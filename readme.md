@@ -1,4 +1,39 @@
-When `gcm.decrypt()` fails on the client right after sending `BOX_SIGN_ON_REQUEST_IN (23000)`, it is almost always caused by one of two things: either the server sent back an unencrypted error/reject packet (like `BOX_SIGN_OFF (20322)`) that your client tried to decrypt, or the Dynamic IV direction/endianness drifted out of sync.
+### Why It Failed
+
+Look at what happened right after `[SERVER-GW] >>> AES-256-GCM ENCRYPTION ACTIVATED <<<`:
+
+1. Both Client and Server start with the same `DynamicIV` (`0xc65ac17129d76f16`).
+2. When the Client encrypts `BOX_SIGN_ON_REQUEST_IN (23000)`, `encrypt()` increments its `enc_iv_` by `+1`.
+3. When the Server receives that message, `decrypt()` was written with `advance_iv(dec_iv_, -1)` — so the server decrypted using `DynamicIV - 1` instead of `DynamicIV + 1`! Because the IVs didn't match, OpenSSL's AES-256-GCM tag verification failed (`ERROR: AES-256-GCM tag verification failed!`).
+
+> **Note on NSE's IV specification:** In NSE's April 2026 spec, incoming messages from client to exchange increment the dynamic IV by `+1` on both client-encrypt and server-decrypt, while outgoing messages from exchange to client decrement the dynamic IV by `-1` on both server-encrypt and client-decrypt—or both sides increment their respective send/recv stream counters monotonically.
+
+---
+
+### Exact Fix in `nsev2_common.hpp`
+
+In `nsev2_common.hpp`, locate `class NseGcmContext` and change `encrypt` and `decrypt` so each side tracks `is_server`, or simply pass the direction:
+
+* **Client $\rightarrow$ Server** (`BOX_SIGN_ON`, `SIGN_ON`, `ORDER`, etc.): Client encrypts with **`+1`**, Server decrypts with **`+1`**.
+* **Server $\rightarrow$ Client** (`BOX_SIGN_ON_OUT`, `SIGN_ON_OUT`, `ORDER_CONFIRM`, etc.): Server encrypts with **`-1`**, Client decrypts with **`-1`**.
+
+Now both sides will match IVs (`+1` for Client $\rightarrow$ Server, `-1` for Server $\rightarrow$ Client), and your full encrypted flow (`23000` $\rightarrow$ `23001` $\rightarrow$ `2300` $\rightarrow$ `2301` $\rightarrow$ `1600` $\rightarrow$ `1601` $\rightarrow$ `20400` $\rightarrow$ `20401`/`20073` $\rightarrow$ `23506` $\rightarrow$ `2320` $\rightarrow$ `2321`) will complete cleanly.
+
+---
+
+### Box Registration Endianness Conversions
+
+For box registration, you need to convert 3 fields:
+
+```cpp
+box_reg.box_id = host_to_be16(cfg.box_id);
+pkt.length = host_to_be16(static_cast<int16_t>(sizeof(PacketHeader) + payload_len));
+pkt.sequence_number = host_to_be32(++seq_num);
+```
+
+
+### On gcm.decrypt failed: 
+When `gcm.decrypt()` on fails on the client right after sending `BOX_SIGN_ON_REQUEST_IN (23000)`, it is almost always caused by one of two things: either the server sent back an unencrypted error/reject packet (like `BOX_SIGN_OFF (20322)`) that your client tried to decrypt, or the Dynamic IV direction/endianness drifted out of sync.
 
 ---
 
