@@ -1,0 +1,72 @@
+Links:
+
+https://ims.connect2nsccl.com/MemberPortal/view/testMrktHome.jsp <-Test Market
+https://www.nseindia.in/static/resources/faqs
+
+https://nsearchives.nseindia.in//web/mediaattachment/2026-12/TP_CM_Trimmed_NNF_PROTOCOL_6.9_20261204154806.pdf -Protocol
+List of Error Codes at Page 202
+
+https://nsearchives.nseindia.com//web/mediaattachment/2026-04/FAQs_New_Encryption_of_Interactive_Messages_Apr2026_20260402174548.pdf
+https://nsearchives.nseindia.com/content/circulars/MSD76883.pdf - connection IPS
+
+New IP and Port: 172.19.12.85 10831
+
+
+# 1. Create a local CA, Server PEM, and Client PEM for mTLS testing
+openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 1 -subj "/CN=NSE-Test-CA"
+
+openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=127.0.0.1"
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1
+cat server.crt server.key > server.pem
+
+openssl req -newkey rsa:2048 -nodes -keyout client.key -out client.csr -subj "/CN=Member-Client-101"
+openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out client.crt -days 1
+cat client.crt client.key > client.pem
+
+# 2. Compile with C++17
+g++ -std=c++17 -O2 -Wall -Wextra nsev2_server.cpp -o nsev2_server -lssl -lcrypto -pthread
+g++ -std=c++17 -O2 -Wall -Wextra nsev2_client.cpp -o nsev2_client -lssl -lcrypto
+
+# 3. Run Server & Client with full credentials and PEM certs
+./nsev2_server --ip 127.0.0.1 --gr-port 9443 --gw-port 9500 --box-id 101 --broker 12345 --user-id 45678 --password "Nse@2026" --version 60900 --server-cert server.pem --server-key server.pem --ca-cert ca.crt
+
+./nsev2_client --ip 127.0.0.1 --port 9443 --box-id 101 --broker 12345 --user-id 45678 --password "Nse@2026" --version 60900 --client-cert client.pem --client-key client.pem --ca-cert ca.crt
+#for Exchange
+#./nsev2_client --ip 172.19.12.85 --port 10831 --box-id <YOUR_BOX_ID> --broker <YOUR_5_CHAR_BROKER_ID> --user-id <YOUR_USER_ID> --password "<YOUR_PASSWORD>" --version 60900 
+  --client-cert <nse_client.pem> --client-key <nse_client.pem> --no-verify-server
+
+#Steps to verify certificate
+#Inspect the Server Cert on 172.19.12.85:10831: If you are unsure which CA bundle validates 172.19.12.85:10831, you can inspect the exact certificate chain it presents over your leased line:
+    openssl s_client -connect 172.19.12.85:10831 -tls1_3 -showcerts
+
+#Verify Reachability & TLS 1.3 Handshake First:
+#Before running the C++ binary, verify your network route and PEM certificate chain against 172.19.12.85:10831 with OpenSSL:
+     openssl s_client -connect 172.19.12.85:10831 -tls1_3  -cert <nse_client.pem> -key <nse_client.pem> -CAfile <nse_ca_bundle.crt>
+
+For logging
+- build this gcm object once MS_GR_RESPONSE -  2401 comes,
+
+ nsev2::MsGrResponse  gr_resp_{};
+ nsev2::NseGcmContext gcm{};
+
+gcm_.init(
+            gr_resp_.cryptographic_key,            // 32B AES-256 key
+            gr_resp_.static_iv,                    //  8B Static IV (bytes 0..7 of 16B IV)
+            gr_resp_.dynamic_iv,                   //  8B Dynamic IV (bytes 8..15 of 16B IV)
+            gr_resp_.cryptographic_additional_key, // 12B GCM Additional Authenticated Data (AAD)
+            false                                  // is_server = false (Client side)
+        );
+
+// 1. Before encrypting & sending (passes plaintext struct or frame; prints Normal + Encrypted copies)
+nsev2::peek_dumpmsg(&box_signon_req, sizeof(box_signon_req), "SEND", &gcm);
+
+// 2. Right after socket recv() and BEFORE gcm.decrypt() (prints Decrypted fields; live IV untouched)
+ssize_t n = ::recv(sock_fd, rx_buf, sizeof(rx_buf), 0);
+if (n > 0) {
+    nsev2::peek_dumpmsg(rx_buf, static_cast<size_t>(n), "RECV", &gcm);
+    // Now run your real decrypt() safely:
+    gcm.decrypt(...);
+}
+
+// 3. Handshake messages before GCM is ready (gcm = nullptr / omitted):
+nsev2::peek_dumpmsg(gr_buf, gr_len, "RECV");
