@@ -89,3 +89,79 @@ if (body_len == sizeof(MsBoxSignOff)) {
 }
 ```
 ### Refer steps.txt to build and run the client and server
+
+
+### Prompt
+
+# Prompt: NSE Capital Market Trimmed NNF v6.9 (C++20 / OpenSSL 3.5)
+
+Act as a senior C++20 low-latency electronic trading systems engineer. Write a complete, production-grade C++20 implementation of the **NSE Capital Market Trimmed Non-NEAT Front-End (NNF) Protocol Version 6.9** login, encryption handshake, and server simulator using **OpenSSL 3.5** (compatible with NSE's OpenSSL 3.4 server).
+
+Deliver three self-contained files:
+1. `nsev2_common.hpp`
+2. `nsev2_server.cpp`
+3. `nsev2_client.cpp`
+
+Followed by exact commands for self-signed `.pem` certificate generation, `g++` compilation, and execution.
+
+---
+
+## 1. Official NSE Reference Specifications & Documentation
+Ensure strict compliance with the official NSE protocol documents, encryption circulars, and FAQs:
+- **NSE Trading Protocols Portal:** https://nseindia.in
+- **CM Trimmed NNF Protocol Specification:** https://nseindia.com
+- **CM New Encryption & Immediate Ack Circular (NSE/CMTR/72769):** https://nseindia.com
+- **F&O Trimmed NNF Protocol Specification:** https://nseindia.com
+- **Encrypted Data Flow FAQ (Annexure 4):** https://nseindia.com
+- **Direct Connection & Gateway Router FAQ:** https://nseindia.com
+- **Trading Protocols FAQs:** https://nseindia.in
+- **Non-NEAT Front-End (NNF) Registration FAQs:** https://nseindia.in
+- **Extranet CA Certificate Path:** Direct-connection members retrieve the Gateway Router CA `.pem` from NSE Extranet `/common/Encryption_CA_Certificate` (or `/comtftp/comtcommon/Encryption_CA_Certificate` for Commodity).
+
+---
+
+## 2. End-to-End Encrypted Login & Session Flow
+Implement the exact 6-stage NSE Direct Connection login sequence:
+1. **TLS 1.3 Gateway Router Handshake:** Connect via TCP to the NSE Gateway Router IP and port using **TLS 1.3** (`TLS1_3_VERSION` min/max), verifying the server certificate against the provided CA `.pem` file (with an option to skip verification when `"none"` or omitted). Set `SSL_CTX_set1_groups_list(ctx, "X25519:P-256:P-384")` on the client so classic key-exchange curves are negotiated cleanly with OpenSSL 3.4 servers and strict network firewalls.
+2. **Gateway Allocation (`2400` -> `2401`):** Send `MS_GR_REQUEST (2400)` over TLS 1.3 and receive `MS_GR_RESPONSE (2401)` containing the allocated Gateway IP/port, `SessionKey` (8B), `CryptographicKey` (32B), `StaticIV` (8B), `DynamicIV` (8B), and `AdditionalKey` / AAD (12B), then cleanly shut down the TLS connection.
+3. **Gateway TCP Connect & Box Registration (`23008` -> `23009`):** Open a plain TCP socket to the allocated Gateway IP/port and send **unencrypted** `MS_SECURE_BOX_REGISTRATION_REQUEST_IN (23008)` framed with the 22-byte outer header containing an OpenSSL `EVP_md5()` checksum; validate `MS_SECURE_BOX_REGISTRATION_RESPONSE_OUT (23009)`.
+4. **Initialize Persistent AES-256-GCM Contexts:** Create persistent OpenSSL 3.x `EVP_CIPHER_CTX` instances for `EVP_aes_256_gcm()`—one for encryption (`DynamicIV + 1` per outbound message) and one for decryption (`DynamicIV - 1` per inbound message). Construct the 16-byte wire IV as `[8-byte static_iv] + [8-byte big-endian dynamic_iv]`, feed the 12-byte `AdditionalKey` as AAD on every packet, and retrieve/set the 16-byte GCM authentication tag via `OSSL_PARAM_construct_octet_string(OSSL_CIPHER_PARAM_AEAD_TAG, ...)` (`EVP_CIPHER_CTX_get_params` / `EVP_CIPHER_CTX_set_params`), placing the 16-byte tag into `OuterPacketHeader::checksum`.
+5. **Encrypted Box Sign-On (`23000` -> `23001`):** Encrypt and send `MS_BOX_SIGN_ON_REQUEST_IN (23000)` carrying the 8-byte `SessionKey`; verify and decrypt `MS_BOX_SIGN_ON_REQUEST_OUT (23001)` (on tag/IV/key failure, the gateway replies with unencrypted `MS_BOX_SIGN_OFF (20322)` with error code `19031` and drops the socket).
+6. **Encrypted Dealer Sign-On (`2300` -> `2301`):** Encrypt and send `SIGNON_IN (2300)` with `ShowIndex = 'T'` (offset 199) to activate Trimmed-NNF mode, and decrypt `SIGNON_OUT (2301)` to complete login.
+
+---
+
+## 3. Reusable Drop-In Header Design (`nsev2_common.hpp`)
+- **Zero-Dependency Portability:** Design `nsev2_common.hpp` as a clean, standalone header-only protocol and diagnostics library so it can be easily `#include`d in other trading/HFT C++ projects to inspect, hex-dump, and decode any sent or received NSE NNF packets without pulling in client/server socket code.
+- **Packet Hex/ASCII Dumper (`peek_dump`):** Provide an inline `peek_dump(label, data, len, max_bytes)` utility that prints formatted hex + ASCII dumps of raw or decrypted buffers.
+- **Protocol Message Decoder (`decode_and_print_message`):** Provide an inline `decode_and_print_message(direction, raw_bytes, len)` utility inside `nsev2_common.hpp` that automatically inspects `MessageHeader::transaction_code` (and supports inspecting optional 22-byte `OuterPacketHeader` framing), converts all big-endian wire fields (`ntohs`, `ntohl`, `ntohll`) to host order, trims space-padded strings, and prints a human-readable field-by-field breakdown of the packet.
+- **Target Decoding Output Format (Match this style for all decoded messages):**
+  ```text
+  --- [DECODE] SEND | TxCode: 2400 (MS_GR_REQUEST) | Len: 48B ---
+    Header : UserID=10001, ErrorCode=0, MsgLen=48, AlphaChar="  "
+    Body   : BoxID=101, BrokerID="12345"
+  ---------------------------------------------------------------
+  --- [DECODE] RECV | TxCode: 2401 (MS_GR_RESPONSE) | Len: 136B ---
+    Header : UserID=10001, ErrorCode=0, MsgLen=136
+    Body   : BoxID=101, BrokerID="12345", GatewayIP="127.0.0.1", GatewayPort=9002
+             SessionKey=<8B hex>, CryptographicKey=<32B hex>
+             StaticIV=<8B hex>, DynamicIV=1000, AAD=<12B hex>
+  ---------------------------------------------------------------
+  --- [DECODE] SEND | TxCode: 23008 (MS_SECURE_BOX_REG_REQUEST_IN) | Len: 42B ---
+    Header : UserID=10001, ErrorCode=0, MsgLen=42
+    Body   : BoxID=101
+  ---------------------------------------------------------------
+  --- [DECODE] SEND | TxCode: 23000 (MS_BOX_SIGN_ON_REQUEST_IN) | Len: 60B ---
+    Header : UserID=10001, ErrorCode=0, MsgLen=60
+    Body   : BoxID=101, BrokerID="12345", SessionKey=<8B hex>
+  ---------------------------------------------------------------
+  --- [DECODE] SEND | TxCode: 2300 (SIGNON_IN) | Len: 276B ---
+    Header : UserID=10001, ErrorCode=0, MsgLen=276
+    Body   : UserID=10001, BrokerID="12345", BranchID=1, Version=60900
+             UserType=0, Workstation="1234501", ShowIndex='T' (Trimmed-NNF)
+  ---------------------------------------------------------------
+  --- [DECODE] RECV | TxCode: 2301 (SIGNON_OUT) | Len: 276B ---
+    Header : UserID=10001, ErrorCode=0, MsgLen=276
+    Body   : UserID=10001, BrokerID="12345", BranchID=1, Version=60900, BrokerStatus='A'
+  ---------------------------------------------------------------
+
