@@ -52,3 +52,24 @@ Co-locate thread, memory, and NIC: Pin your trading thread to a core on the exac
 The problem: Averages and medians (p50) completely hide OS noise. A kernel interrupt or SMI (System Management Interrupt) might happen once every few thousand packets, leaving p50 untouched while causing catastrophic tail latency when market volatility spikes.
 HDR Histograms: High Dynamic Range (HDR) histograms record latency across orders of magnitude with high precision and low memory overhead, capturing p99, p99.9, p99.99, and max values over millions of samples without distorting the measurement itself.
 Practical benchmarking baseline: As noted at the bottom of the image, even on a standard single-socket development machine without custom kernel boot flags, running taskset -c <core> alongside the performance governor removes the majority of scheduling and frequency-scaling variance during microbenchmarks.
+
+
+
+2. Power States & Wake-Up Latency
+
+• intel_idle.max_cstate=0 & processor.max_cstate=0: Disables deep CPU sleep states (C-states), preventing tens of microseconds of wake-up latency. (On AMD EPYC/Ryzen systems, replace intel_idle.max_cstate=0 with processor.max_cstate=1 or disable Global C-State Control in BIOS.)
+• idle=poll: Keeps idle cores spinning in a tight loop instead of executing HLT/MWAIT, eliminating even C1 wake-up latency at the cost of maximum idle power draw and heat. (Omit idle=poll if thermal headroom is tight or if your application already busy-spins 100% of the time.)
+
+3. Watchdogs, Clocks & Jitter Suppression
+
+• nowatchdog & nosoftlockup: Disables kernel NMI/soft-lockup watchdog timers that periodically interrupt cores to check for hung tasks.
+• mce=ignore_ce: Prevents the kernel from polling/interrupting cores for corrected Machine Check Exceptions (such as single-bit ECC memory corrections).
+• skew_tick=1: Staggers residual timer ticks across cores so multiple cores do not contend on internal kernel locks simultaneously.
+• tsc=reliable & clocksource=tsc: Locks the system clocksource to the CPU Time Stamp Counter (TSC) and bypasses periodic clocksource watchdog verification checks.
+
+Complementary OS-Level Step: systemd CPUAffinity
+
+To ensure systemd itself never spawns early boot services onto cores 2–7 before your cpuset rules load, add this line to /etc/systemd/system.conf:
+ini
+[Manager]
+CPUAffinity=0 1
