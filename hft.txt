@@ -1,0 +1,54 @@
+1. Core & Interrupt Isolation
+isolcpus=domain,managed_irq,2-7: Removes cores 2–7 from general SMP scheduler load balancing (domain) and stops PCIe/NVMe drivers from automatically binding managed interrupt vectors (managed_irq) to them.
+nohz_full=2-7: Suppresses periodic scheduling timer ticks on cores 2–7 whenever at most one runnable thread is active on a core.
+rcu_nocbs=2-7 & rcu_nocb_poll: Offloads Read-Copy-Update (RCU) kernel memory cleanup callbacks onto housekeeping cores (0-1) and uses a polling kthread so the kernel never sends wake-up IPIs to isolated cores.
+irqaffinity=0-1: Forces all general hardware interrupts (IRQs) onto housekeeping cores 0–1. (Also disable the irqbalance service via sudo systemctl disable --now irqbalance so it does not overwrite your affinities.)
+kthread_cpus=0-1 & workqueue.unbound_cpus=0-1: Restricts unbound kernel threads and background workqueues strictly to housekeeping cores 0–1.
+
+https://share.google/aimode/289v4NB4zyITBzv8s
+
+Here is a complete /etc/default/grub template configured for a dedicated low-latency host (assuming cores 0–1 are reserved for OS housekeeping and cores 2–7 are isolated for trading/latency-critical threads):  
+# /etc/default/grub
+GRUB_CMDLINE_LINUX_DEFAULT="quiet \
+  isolcpus=domain,managed_irq,2-7 \
+  nohz_full=2-7 \
+  rcu_nocbs=2-7 \
+  rcu_nocb_poll \
+  irqaffinity=0-1 \
+  kthread_cpus=0-1 \
+  workqueue.unbound_cpus=0-1 \
+  intel_idle.max_cstate=0 \
+  processor.max_cstate=0 \
+  idle=poll \
+  nosoftlockup \
+  nowatchdog \
+  mce=ignore_ce \
+  skew_tick=1 \
+  tsc=reliable \
+  clocksource=tsc"
+# Confirm active kernel command line
+cat /proc/cmdline
+
+# Confirm which cores the kernel considers isolated
+cat /sys/devices/system/cpu/isolated
+
+# Confirm nohz_full status
+cat /sys/devices/system/cpu/nohz_full
+# List all threads (including kernel threads) currently assigned to cores 2-7 ps -eLo pid,tid,psr,cls,pri,ni,comm | awk '$3 ~ /^[2-7]$/'
+ 
+#check /sys/class/net/<nic>/device/numa_node to see which socket physically owns your NIC.  
+
+02. Disable C-States & Frequency Scaling
+The problem: Modern CPUs save power by dropping clock speeds (P-states) or powering down core components during idle gaps (C-states). Waking a core from a deep sleep state (like C6) takes tens of microseconds—an eternity in HFT—and resets local caches.
+Disable C-States (intel_idle.max_cstate=0 / processor.max_cstate=0): Forces the CPU to stay in C0 (fully active) or C1 at deepest, eliminating wake-up latency spikes during brief lulls in market data.
+Performance Governor (cpupower frequency-set -g performance): Locks the CPU at its maximum non-boost or sustained P-state frequency rather than dynamically ramping clocks up and down (ondemand or powersave). Note that many HFT shops also disable Turbo Boost in BIOS to keep clock speeds strictly deterministic and avoid thermal throttling dips.
+
+03. Respect NUMA Topology
+The problem: On multi-socket servers, each physical CPU socket has its own local RAM bank and local PCIe lanes (a NUMA node). Accessing memory or a network card attached to a remote socket forces data across the inter-socket interconnect (Intel UPI or AMD Infinity Fabric), adding roughly 40–100+ nanoseconds per hop and introducing interconnect contention.
+Check topology: Use lscpu or numactl --hardware to map which cores belong to which NUMA node, and check /sys/class/net/<nic>/device/numa_node to see which socket physically owns your NIC.
+Co-locate thread, memory, and NIC: Pin your trading thread to a core on the exact same NUMA node as the PCIe slot holding your NIC, and bind its memory allocations locally (e.g., numactl --cpunodebind=0 --membind=0).
+
+04. Measure Jitter at p99.9 & p99.99
+The problem: Averages and medians (p50) completely hide OS noise. A kernel interrupt or SMI (System Management Interrupt) might happen once every few thousand packets, leaving p50 untouched while causing catastrophic tail latency when market volatility spikes.
+HDR Histograms: High Dynamic Range (HDR) histograms record latency across orders of magnitude with high precision and low memory overhead, capturing p99, p99.9, p99.99, and max values over millions of samples without distorting the measurement itself.
+Practical benchmarking baseline: As noted at the bottom of the image, even on a standard single-socket development machine without custom kernel boot flags, running taskset -c <core> alongside the performance governor removes the majority of scheduling and frequency-scaling variance during microbenchmarks.
